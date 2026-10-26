@@ -1,13 +1,14 @@
 blueprint:
   name: "Clean & Simple Universal Occupancy Lighting for PIR & Radar Sensors"
   description: >-
-    # 💡 Universal Occupancy Lighting · v2.0
+    # 💡 Universal Occupancy Lighting · v2.1
 
     Motion-activated lighting for PIR & radar sensors (Aqara FP300, Eve Motion, etc.).
     Occupied = at least one sensor detects presence.
 
-    **Features:** illuminance gate · brightness & color temp · fade-in ·
-    dim-before-off · schedule restriction · "keep lights on" override · off-delay in seconds
+    **Features:** illuminance gate with grace period · brightness & color temp (optional) · fade-in ·
+    dim-before-off · schedule restriction · "keep lights on" override · enable condition
+    (e.g. pets home alone) · off-delay in seconds
 
     ---
 
@@ -22,6 +23,8 @@ blueprint:
     Required fields = *
 
   domain: automation
+  homeassistant:
+    min_version: 2024.10.0
 
   input:
 
@@ -73,6 +76,22 @@ blueprint:
               mode: box
               step: 1.0
 
+        illuminance_grace_seconds:
+          name: Illuminance Grace Period after Turn-Off (seconds)
+          description: >-
+            Some sensors (e.g. Aqara FP300) keep reporting the bright reading for a while
+            after the lights go off. For this long after the lights turned off, the
+            illuminance check is skipped, so the lights come back on when someone
+            re-enters. 0 = off.
+          default: 0
+          selector:
+            number:
+              min: 0.0
+              max: 300.0
+              unit_of_measurement: sec
+              mode: box
+              step: 1.0
+
     lights_appearance:
       name: "💡 Lights & Appearance *"
       description: Which lights to control and how they should appear when turned on
@@ -104,11 +123,13 @@ blueprint:
 
         brightness_pct:
           name: Brightness when Turning On (%)
-          description: Target brightness when occupancy is detected.
+          description: >-
+            Target brightness when occupancy is detected. Set to 0 to skip –
+            the light keeps the brightness it had last time.
           default: 100
           selector:
             number:
-              min: 1.0
+              min: 0.0
               max: 100.0
               unit_of_measurement: '%'
               mode: slider
@@ -185,6 +206,30 @@ blueprint:
               domain: schedule
               multiple: false
 
+    enable_condition:
+      name: "🚦 Enable Condition (Optional)"
+      description: >-
+        Only turn lights on while an entity is on – e.g. "someone is home",
+        so pets home alone don't switch the lights on.
+      icon: mdi:dog-side
+      collapsed: true
+      input:
+
+        enable_entity:
+          name: Only Turn On While This Is On
+          description: >-
+            Leave empty to always turn on. While this entity is off, occupancy does not
+            turn the lights on (turning off still works). When it switches on while the
+            area is occupied, the lights turn on.
+          default: []
+          selector:
+            entity:
+              domain:
+                - binary_sensor
+                - input_boolean
+                - switch
+              multiple: false
+
     keep_lights_on:
       name: "🔒 Keep Lights On (Optional)"
       description: >-
@@ -197,7 +242,8 @@ blueprint:
           name: Enable Keep Lights On Override
           description: >-
             While the helper is on, lights won't dim or turn off automatically.
-            They still turn on normally with occupancy.
+            They still turn on normally with occupancy. When the helper is switched
+            off and the area is empty, the normal turn-off starts.
           default: false
           selector:
             boolean:
@@ -272,40 +318,97 @@ variables:
   sensors: !input occupancy_sensors
   enable_dim: !input enable_dim_before_off
   illuminance_sensor_entity: !input illuminance_sensor
+  illuminance_grace: !input illuminance_grace_seconds
   schedule_enabled: !input enable_schedule_restriction
   schedule_helper_entity: !input schedule_helper
+  enable_entity_id: !input enable_entity
+  brightness: !input brightness_pct
   color_temp: !input color_temp_kelvin
   off_delay_sec: !input off_delay_seconds
   lights_off_target: !input lights_turn_off
   keep_on_enabled: !input enable_keep_lights_on
   keep_on_helper_entity: !input keep_lights_on_helper
+  # All light entities of "Lights to Turn Off" (entity_id, device_id and area_id resolved)
+  lights_off_entities: >-
+    {% set ns = namespace(entities=[]) %}
+    {% if lights_off_target.entity_id is defined %}
+      {% if lights_off_target.entity_id is string %}
+        {% set ns.entities = [lights_off_target.entity_id] %}
+      {% else %}
+        {% set ns.entities = lights_off_target.entity_id | list %}
+      {% endif %}
+    {% endif %}
+    {% if lights_off_target.device_id is defined %}
+      {% set devices = [lights_off_target.device_id] if lights_off_target.device_id is string else lights_off_target.device_id %}
+      {% for dev in devices %}
+        {% set ns.entities = ns.entities + (device_entities(dev) | select('match', 'light\\.') | list) %}
+      {% endfor %}
+    {% endif %}
+    {% if lights_off_target.area_id is defined %}
+      {% set areas = [lights_off_target.area_id] if lights_off_target.area_id is string else lights_off_target.area_id %}
+      {% for area in areas %}
+        {% set ns.entities = ns.entities + (area_entities(area) | select('match', 'light\\.') | list) %}
+      {% endfor %}
+    {% endif %}
+    {{ ns.entities }}
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FIX 1: Trigger on "off" WITHOUT "for" – the delay moves into the action
-# block so the timer starts from the LAST sensor going off, not the first.
-# With mode: restart, any new "on" event during the delay cancels the
-# turn-off sequence automatically.
+# Trigger on "off" WITHOUT "for" – the delay moves into the action block so the
+# timer starts from the LAST sensor going off, not the first. With
+# mode: restart, any new "on" event during the delay cancels the turn-off
+# sequence automatically.
+# "Enabled" and "KeepOff" re-check the area when the enable condition turns
+# on or the keep-lights-on helper turns off: occupied → turn on (Branch 1),
+# empty → normal turn-off (Branch 2).
 # ─────────────────────────────────────────────────────────────────────────────
-trigger:
-  - platform: state
+triggers:
+  - trigger: state
     entity_id: !input occupancy_sensors
     to: "on"
     id: Occupied
 
-  - platform: state
+  - trigger: state
     entity_id: !input occupancy_sensors
     to: "off"
     id: Unoccupied
 
-action:
+  - trigger: state
+    entity_id: !input enable_entity
+    to: "on"
+    id: Enabled
+
+  - trigger: state
+    entity_id: !input keep_lights_on_helper
+    to: "off"
+    id: KeepOff
+
+actions:
   - choose:
 
       # ── Branch 1: Occupancy detected ──────────────────────────────────────
       - conditions:
           - condition: trigger
-            id: Occupied
+            id:
+              - Occupied
+              - Enabled
 
-          # Illuminance check: skip if no sensor is configured
+          # At least one sensor is on (needed for "Enabled")
+          - condition: template
+            value_template: >-
+              {{ expand(sensors) | selectattr('state', 'eq', 'on') | list | length > 0 }}
+
+          # Enable condition: skip if no entity is configured
+          - condition: or
+            conditions:
+              - condition: template
+                value_template: >-
+                  {{ enable_entity_id in [none, [], ''] }}
+              - condition: state
+                entity_id: !input enable_entity
+                state: "on"
+
+          # Illuminance check: skip if no sensor is configured, or if the lights
+          # were turned off less than the grace period ago (sensor still reads bright)
           - condition: or
             conditions:
               - condition: template
@@ -314,8 +417,15 @@ action:
               - condition: numeric_state
                 entity_id: !input illuminance_sensor
                 below: !input illuminance_threshold
+              - condition: template
+                value_template: >-
+                  {{ illuminance_grace | int(0) > 0
+                     and expand(lights_off_entities)
+                         | selectattr('state', 'eq', 'off')
+                         | selectattr('last_changed', 'gt', now() - timedelta(seconds=illuminance_grace | int(0)))
+                         | list | length > 0 }}
 
-          # ── FIX 2: Schedule check – also skip if helper entity is not set ──
+          # Schedule check – also skip if helper entity is not set
           - condition: or
             conditions:
               - condition: template
@@ -328,30 +438,51 @@ action:
                 state: "on"
 
         sequence:
-          # Turn on with or without color temperature
-          - if:
-              - condition: template
-                value_template: "{{ color_temp | int(0) > 0 }}"
-            then:
-              - service: light.turn_on
+          # Turn on – brightness and color temperature only if set (> 0)
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ brightness | int(0) > 0 and color_temp | int(0) > 0 }}"
+                sequence:
+                  - action: light.turn_on
+                    target: !input lights_turn_on
+                    data:
+                      brightness_pct: !input brightness_pct
+                      color_temp_kelvin: !input color_temp_kelvin
+                      transition: !input turn_on_transition
+              - conditions:
+                  - condition: template
+                    value_template: "{{ brightness | int(0) > 0 }}"
+                sequence:
+                  - action: light.turn_on
+                    target: !input lights_turn_on
+                    data:
+                      brightness_pct: !input brightness_pct
+                      transition: !input turn_on_transition
+              - conditions:
+                  - condition: template
+                    value_template: "{{ color_temp | int(0) > 0 }}"
+                sequence:
+                  - action: light.turn_on
+                    target: !input lights_turn_on
+                    data:
+                      color_temp_kelvin: !input color_temp_kelvin
+                      transition: !input turn_on_transition
+            default:
+              - action: light.turn_on
                 target: !input lights_turn_on
                 data:
-                  brightness_pct: !input brightness_pct
-                  color_temp_kelvin: !input color_temp_kelvin
-                  transition: !input turn_on_transition
-            else:
-              - service: light.turn_on
-                target: !input lights_turn_on
-                data:
-                  brightness_pct: !input brightness_pct
                   transition: !input turn_on_transition
 
       # ── Branch 2: Area unoccupied (all sensors off) ───────────────────────
       - conditions:
           - condition: trigger
-            id: Unoccupied
+            id:
+              - Unoccupied
+              - Enabled
+              - KeepOff
 
-          # ── FIX 3: Filter unavailable/unknown sensors so they don't block turn-off ──
+          # Filter unavailable/unknown sensors so they don't block turn-off.
           # Check that no reachable sensor is still "on"
           - condition: template
             value_template: >-
@@ -361,7 +492,7 @@ action:
               {{ reachable | length > 0
                  and (reachable | selectattr('state', 'eq', 'on') | list | length) == 0 }}
 
-          # ── Keep Lights On: skip turn-off if override helper is active ──
+          # Keep Lights On: skip turn-off if override helper is active
           - condition: or
             conditions:
               - condition: template
@@ -374,7 +505,7 @@ action:
                   {{ not is_state(keep_on_helper_entity, 'on') }}
 
         sequence:
-          # ── FIX 1 continued: Wait the configured off-delay here ──
+          # Wait the configured off-delay here.
           # With mode: restart, any sensor going "on" during this wait
           # restarts the automation → Branch 1 fires → lights stay on.
           - delay:
@@ -390,42 +521,20 @@ action:
               {{ reachable | length > 0
                  and (reachable | selectattr('state', 'eq', 'on') | list | length) == 0 }}
 
-          # ── FIX 5: Skip dim/off if lights were already turned off manually ──
-          # Resolve all light entities from the target (entity_id, device_id, area_id)
-          # and stop if none of them are currently on.
+          # Skip dim/off if lights were already turned off manually
           - condition: template
             value_template: >-
-              {% set ns = namespace(entities=[]) %}
-              {% if lights_off_target.entity_id is defined %}
-                {% if lights_off_target.entity_id is string %}
-                  {% set ns.entities = [lights_off_target.entity_id] %}
-                {% else %}
-                  {% set ns.entities = lights_off_target.entity_id | list %}
-                {% endif %}
-              {% endif %}
-              {% if lights_off_target.device_id is defined %}
-                {% set devices = [lights_off_target.device_id] if lights_off_target.device_id is string else lights_off_target.device_id %}
-                {% for dev in devices %}
-                  {% set ns.entities = ns.entities + (device_entities(dev) | select('match', 'light\\.') | list) %}
-                {% endfor %}
-              {% endif %}
-              {% if lights_off_target.area_id is defined %}
-                {% set areas = [lights_off_target.area_id] if lights_off_target.area_id is string else lights_off_target.area_id %}
-                {% for area in areas %}
-                  {% set ns.entities = ns.entities + (area_entities(area) | select('match', 'light\\.') | list) %}
-                {% endfor %}
-              {% endif %}
-              {{ ns.entities | select('is_state', 'on') | list | length > 0 }}
+              {{ lights_off_entities | select('is_state', 'on') | list | length > 0 }}
 
           - if:
               - condition: template
                 value_template: "{{ not enable_dim }}"
             then:
-              - service: light.turn_off
+              - action: light.turn_off
                 target: !input lights_turn_off
             else:
               # Dim phase
-              - service: light.turn_on
+              - action: light.turn_on
                 target: !input lights_turn_off
                 data:
                   brightness_pct: !input dim_brightness_pct
@@ -443,11 +552,11 @@ action:
                   {{ reachable | length > 0
                      and (reachable | selectattr('state', 'eq', 'on') | list | length) == 0 }}
               # Final turn-off
-              - service: light.turn_off
+              - action: light.turn_off
                 target: !input lights_turn_off
 
     default: []
 
 mode: restart
-# ── FIX 4: Suppress log warnings from frequent sensor state changes ──
+# Suppress log warnings from frequent sensor state changes
 max_exceeded: silent
