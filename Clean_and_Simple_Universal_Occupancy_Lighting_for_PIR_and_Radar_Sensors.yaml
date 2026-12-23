@@ -1,7 +1,7 @@
 blueprint:
   name: "Clean & Simple Universal Occupancy Lighting for PIR & Radar Sensors"
   description: >-
-    # 💡 Universal Occupancy Lighting · v2.1
+    # 💡 Universal Occupancy Lighting · v2.2
 
     Motion-activated lighting for PIR & radar sensors (Aqara FP300, Eve Motion, etc.).
     Occupied = at least one sensor detects presence.
@@ -102,7 +102,8 @@ blueprint:
         lights_turn_on:
           name: Lights to Turn On *
           description: >-
-            Turned on when occupancy is detected (and dark enough). Supports entities, devices, and areas.
+            Turned on when occupancy is detected (and dark enough). Supports entities, devices, areas,
+            floors, and labels.
           default: {}
           selector:
             target:
@@ -241,7 +242,8 @@ blueprint:
         enable_keep_lights_on:
           name: Enable Keep Lights On Override
           description: >-
-            While the helper is on, lights won't dim or turn off automatically.
+            While the helper is on, lights won't dim or turn off automatically. Switching
+            it on also stops a turn-off that is already running.
             They still turn on normally with occupancy. When the helper is switched
             off and the area is empty, the normal turn-off starts.
           default: false
@@ -270,7 +272,8 @@ blueprint:
         enable_dim_before_off:
           name: Enable Dim before Turning Off
           description: >-
-            Gradually dim lights as a warning before turning off.
+            Gradually dim lights as a warning before turning off. If someone returns
+            during the dim phase, the lights go back to how they were before.
           default: false
           selector:
             boolean: {}
@@ -325,41 +328,63 @@ variables:
   brightness: !input brightness_pct
   color_temp: !input color_temp_kelvin
   off_delay_sec: !input off_delay_seconds
+  dim_brightness: !input dim_brightness_pct
+  lights_on_target: !input lights_turn_on
   lights_off_target: !input lights_turn_off
   keep_on_enabled: !input enable_keep_lights_on
   keep_on_helper_entity: !input keep_lights_on_helper
-  # All light entities of "Lights to Turn Off" (entity_id, device_id and area_id resolved)
-  lights_off_entities: >-
-    {% set ns = namespace(entities=[]) %}
-    {% if lights_off_target.entity_id is defined %}
-      {% if lights_off_target.entity_id is string %}
-        {% set ns.entities = [lights_off_target.entity_id] %}
-      {% else %}
-        {% set ns.entities = lights_off_target.entity_id | list %}
-      {% endif %}
-    {% endif %}
-    {% if lights_off_target.device_id is defined %}
-      {% set devices = [lights_off_target.device_id] if lights_off_target.device_id is string else lights_off_target.device_id %}
-      {% for dev in devices %}
-        {% set ns.entities = ns.entities + (device_entities(dev) | select('match', 'light\\.') | list) %}
+  # Light entities of both targets as [turn on, turn off]
+  # (entity_id, device_id, area_id, floor_id and label_id resolved)
+  light_lists: >-
+    {% set ns = namespace(lists=[]) %}
+    {% for target in [lights_on_target, lights_off_target] %}
+      {% set sel = namespace(ids={}) %}
+      {% for key in ['entity_id', 'device_id', 'area_id', 'floor_id', 'label_id'] %}
+        {% set value = target.get(key) or [] %}
+        {% set sel.ids = dict(sel.ids, **{key: [value] if value is string else value | list}) %}
       {% endfor %}
-    {% endif %}
-    {% if lights_off_target.area_id is defined %}
-      {% set areas = [lights_off_target.area_id] if lights_off_target.area_id is string else lights_off_target.area_id %}
-      {% for area in areas %}
-        {% set ns.entities = ns.entities + (area_entities(area) | select('match', 'light\\.') | list) %}
+      {% set t = namespace(devices=sel.ids['device_id'], areas=sel.ids['area_id'], found=[]) %}
+      {% for floor in sel.ids['floor_id'] %}
+        {% set t.areas = t.areas + (floor_areas(floor) | list) %}
       {% endfor %}
-    {% endif %}
-    {{ ns.entities }}
+      {% for label in sel.ids['label_id'] %}
+        {% set t.areas = t.areas + (label_areas(label) | list) %}
+        {% set t.devices = t.devices + (label_devices(label) | list) %}
+        {% set t.found = t.found + (label_entities(label) | list) %}
+      {% endfor %}
+      {% for area in t.areas | unique %}
+        {% set t.found = t.found + (area_entities(area) | list) %}
+      {% endfor %}
+      {% for dev in t.devices | unique %}
+        {% set t.found = t.found + (device_entities(dev) | list) %}
+      {% endfor %}
+      {% set lights = t.found | select('match', 'light\\.') | reject('is_hidden_entity') | list %}
+      {% set ns.lists = ns.lists + [(sel.ids['entity_id'] + lights) | unique | list] %}
+    {% endfor %}
+    {{ ns.lists }}
+  # Light groups are expanded to their members
+  lights_on_entities: "{{ expand(light_lists[0]) | map(attribute='entity_id') | list }}"
+  lights_off_entities: "{{ expand(light_lists[1]) | map(attribute='entity_id') | list }}"
+  # Temporary scenes, created right before dimming:
+  # dim_scene  = all dimmed lights, exists only while a dim phase is running
+  # last_scene = brightness for the next turn-on, only used if brightness is 0 (skip)
+  dim_scene: "scene.{{ this.entity_id.split('.')[1] }}_before_dim"
+  last_scene: "scene.{{ this.entity_id.split('.')[1] }}_last_brightness"
+  # True if this trigger interrupted a dim phase and dimmed lights are still on
+  dim_interrupted: >-
+    {{ states[dim_scene] is not none
+       and expand(state_attr(dim_scene, 'entity_id') or [])
+           | selectattr('state', 'eq', 'on') | list | length > 0 }}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Trigger on "off" WITHOUT "for" – the delay moves into the action block so the
 # timer starts from the LAST sensor going off, not the first. With
 # mode: restart, any new "on" event during the delay cancels the turn-off
 # sequence automatically.
-# "Enabled" and "KeepOff" re-check the area when the enable condition turns
-# on or the keep-lights-on helper turns off: occupied → turn on (Branch 1),
-# empty → normal turn-off (Branch 2).
+# "Enabled" re-checks the area when the enable condition turns on:
+# occupied → turn on (Branch 1), empty → normal turn-off (Branch 2).
+# "KeepOff" starts the normal turn-off if the area is empty (Branch 2).
+# "KeepOn" matches no branch: the restart alone cancels a running turn-off.
 # ─────────────────────────────────────────────────────────────────────────────
 triggers:
   - trigger: state
@@ -381,8 +406,48 @@ triggers:
     entity_id: !input keep_lights_on_helper
     to: "off"
     id: KeepOff
+    enabled: !input enable_keep_lights_on
+
+  - trigger: state
+    entity_id: !input keep_lights_on_helper
+    to: "on"
+    id: KeepOn
+    enabled: !input enable_keep_lights_on
 
 actions:
+  # ── Dim phase interrupted: restore the lights as they were before dimming ──
+  # Independent of illuminance, schedule and enable condition, because the
+  # lights are still on and would otherwise stay at the dim level.
+  - if:
+      - condition: trigger
+        id:
+          - Occupied
+          - KeepOn
+      - condition: template
+        value_template: "{{ states[dim_scene] is not none }}"
+    then:
+      - if:
+          - condition: template
+            value_template: "{{ dim_interrupted }}"
+        then:
+          - action: scene.turn_on
+            target:
+              entity_id: "{{ dim_scene }}"
+            data:
+              transition: !input turn_on_transition
+            continue_on_error: true
+          - action: scene.delete
+            target:
+              entity_id: >-
+                {{ [dim_scene, last_scene]
+                   | select('in', states.scene | map(attribute='entity_id') | list)
+                   | list }}
+          - stop: Lights restored after interrupted dim phase
+      # All dimmed lights were turned off manually – continue normally
+      - action: scene.delete
+        target:
+          entity_id: "{{ dim_scene }}"
+
   - choose:
 
       # ── Branch 1: Occupancy detected ──────────────────────────────────────
@@ -438,6 +503,31 @@ actions:
                 state: "on"
 
         sequence:
+          # Brightness 0 (skip): the lights remember the dim level as their last
+          # brightness, so bring back the brightness from before the dim phase
+          - if:
+              - condition: template
+                value_template: "{{ states[last_scene] is not none }}"
+            then:
+              - if:
+                  - condition: template
+                    value_template: >-
+                      {{ brightness | int(0) == 0
+                         and expand(state_attr(last_scene, 'entity_id') or [])
+                             | selectattr('state', 'eq', 'on') | list | length == 0 }}
+                then:
+                  - action: scene.turn_on
+                    target:
+                      entity_id: "{{ last_scene }}"
+                    data:
+                      transition: !input turn_on_transition
+                    continue_on_error: true
+                  - delay:
+                      seconds: !input turn_on_transition
+              - action: scene.delete
+                target:
+                  entity_id: "{{ last_scene }}"
+
           # Turn on – brightness and color temperature only if set (> 0)
           - choose:
               - conditions:
@@ -533,12 +623,45 @@ actions:
               - action: light.turn_off
                 target: !input lights_turn_off
             else:
-              # Dim phase
-              - action: light.turn_on
-                target: !input lights_turn_off
-                data:
-                  brightness_pct: !input dim_brightness_pct
-                  transition: !input dim_transition_seconds
+              # Dim phase – only lights that are on and brighter than the dim level
+              - variables:
+                  dim_lights: >-
+                    {{ expand(lights_off_entities)
+                       | selectattr('state', 'eq', 'on')
+                       | selectattr('attributes.brightness', 'number')
+                       | selectattr('attributes.brightness', 'gt', (dim_brightness | float(0) * 2.55) | round | int)
+                       | map(attribute='entity_id') | list }}
+                  last_scene_lights: >-
+                    {{ dim_lights | select('in', lights_on_entities) | list
+                       if brightness | int(0) == 0 else [] }}
+              - if:
+                  - condition: template
+                    value_template: "{{ dim_lights | length > 0 }}"
+                then:
+                  # Remember the current state. An existing scene belongs to a dim
+                  # phase that was restarted, so it already holds the right values.
+                  - if:
+                      - condition: template
+                        value_template: "{{ states[dim_scene] is none }}"
+                    then:
+                      - action: scene.create
+                        data:
+                          scene_id: "{{ dim_scene.split('.')[1] }}"
+                          snapshot_entities: "{{ dim_lights }}"
+                      - if:
+                          - condition: template
+                            value_template: "{{ last_scene_lights | length > 0 }}"
+                        then:
+                          - action: scene.create
+                            data:
+                              scene_id: "{{ last_scene.split('.')[1] }}"
+                              snapshot_entities: "{{ last_scene_lights }}"
+                  - action: light.turn_on
+                    target:
+                      entity_id: "{{ dim_lights }}"
+                    data:
+                      brightness_pct: !input dim_brightness_pct
+                      transition: !input dim_transition_seconds
               # Wait for transition to complete, then hold at dim level
               - delay:
                   seconds: !input dim_transition_seconds
@@ -554,6 +677,13 @@ actions:
               # Final turn-off
               - action: light.turn_off
                 target: !input lights_turn_off
+              - if:
+                  - condition: template
+                    value_template: "{{ states[dim_scene] is not none }}"
+                then:
+                  - action: scene.delete
+                    target:
+                      entity_id: "{{ dim_scene }}"
 
     default: []
 
